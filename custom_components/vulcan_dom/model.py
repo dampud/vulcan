@@ -147,6 +147,7 @@ class Lesson:
     previous_start: datetime | None = None
     previous_end: datetime | None = None
     previous_position: int | None = None
+    additional: bool = False
 
 
 @dataclass
@@ -244,6 +245,7 @@ class PupilData:
     login_id: int
     name: str
     lessons: list[Lesson] = field(default_factory=list)
+    free_days: list[dict] = field(default_factory=list)
     exams: list[Exam] = field(default_factory=list)
     homework: list[Homework] = field(default_factory=list)
     grades: list[Grade] = field(default_factory=list)
@@ -434,7 +436,7 @@ def parse_lesson(raw: dict) -> Lesson | None:
         day=day,
         start=datetime.combine(day, start_t, TZ),
         end=datetime.combine(day, end_t, TZ),
-        position=slot.get("Position"),
+        position=slot.get("Position") if (slot.get("Position") or 0) > 0 else None,
         subject=subject,
         teacher=teacher,
         room=room,
@@ -443,6 +445,7 @@ def parse_lesson(raw: dict) -> Lesson | None:
         cancelled=cancelled,
         change_note=note,
         change_type=change_type,
+        additional=bool(raw.get("Additional")),
     )
 
 
