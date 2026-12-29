@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -19,6 +19,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from . import model as m
+from .coordinator import _short
 from .entity import VulcanEntity
 
 MAX_LIST = 10
@@ -64,6 +65,15 @@ def _changes(p: m.PupilData) -> list[m.Lesson]:
     return p.changes_between(_today(), _today() + timedelta(days=7))
 
 
+def _change_text(l: m.Lesson) -> str:
+    co = f"lekcja {l.position}" if l.position or not l.additional else "zajęcia dodatkowe"
+    stan = "ODWOŁANA " if l.cancelled else ("PRZENIESIONA " if l.moved else "")
+    skad = ""
+    if l.moved:
+        skad = f" (z {'' if l.previous_day == l.day else l.previous_day.isoformat() + ' '}{l.previous_start.strftime('%H:%M')})"
+    return f"{l.day.isoformat()} {co}: {stan}{l.subject}{skad}" + (f" ({l.teacher})" if l.teacher else "")
+
+
 def _att_entry(a: m.Attendance) -> dict[str, Any]:
     return {"data": a.day.isoformat(), "lekcja": a.position, "przedmiot": a.subject,
             "rodzaj": a.kind, "spoznienie": a.late}
@@ -92,6 +102,26 @@ def _attendance_attrs(p: m.PupilData) -> dict[str, Any]:
         # słownik typów obecności tej szkoły — same nazwy kategorii, bez treści dziennika.
         # Pozwala sprawdzić, czy defensywne mapowanie flag trafia w realne dane.
         "rodzaje": sorted({a.kind for a in p.attendance if a.kind}),
+    }
+
+
+def _note_entry(n: m.Note) -> dict[str, Any]:
+    return {"data": n.day.isoformat() if n.day else None, "pozytywna": n.positive,
+            "kategoria": n.category, "tresc": _short(n.content), "nauczyciel": n.teacher}
+
+
+def _notes_attrs(p: m.PupilData) -> dict[str, Any]:
+    # Najnowsze pierwsze, uwagi bez daty na końcu. Treść przycinamy jak w zdarzeniach,
+    # a listę do MAX_LIST. Do recordera nie trafia wcale (patrz VulcanNotesSensor).
+    # Zdarzenie `new_note` widzi tylko uwagi wpisane po konfiguracji; atrybut pokazuje też starsze.
+    notes = sorted(p.notes, key=lambda n: (n.day is not None, n.day or date.min), reverse=True)
+    return {
+        "pozytywne": sum(1 for n in p.notes if n.positive),
+        "negatywne": sum(1 for n in p.notes if not n.positive),
+        "uwagi": [_note_entry(n) for n in notes[:MAX_LIST]],
+        "pokazano": min(len(notes), MAX_LIST),
+        "wszystkich": len(notes),
+        "lista_przycieta": len(notes) > MAX_LIST,
     }
 
 
@@ -130,6 +160,8 @@ def _grades_attrs(p: m.PupilData) -> dict[str, Any]:
 class VulcanSensorDescription(SensorEntityDescription):
     value: Callable[[m.PupilData], Any]
     attrs: Callable[[m.PupilData], dict[str, Any]] = lambda p: {}
+    # dodatkowy warunek dostępności (koordynator, Pupil.Id) — np. skrzynka bez usługi rozszerzonej
+    available_fn: Callable[[Any, int], bool] = lambda coord, pid: True
 
 
 SENSORS: tuple[VulcanSensorDescription, ...] = (
@@ -166,8 +198,7 @@ SENSORS: tuple[VulcanSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         value=lambda p: len(_changes(p)),
         attrs=lambda p: {"zmiany": [
-            f"{l.day.isoformat()} lekcja {l.position}: {'ODWOŁANA ' if l.cancelled else ''}{l.subject}"
-            + (f" ({l.teacher})" if l.teacher else "") for l in _changes(p)[:MAX_LIST]
+            _change_text(l) for l in _changes(p)[:MAX_LIST]
         ]},
     ),
     VulcanSensorDescription(
@@ -190,6 +221,7 @@ SENSORS: tuple[VulcanSensorDescription, ...] = (
     VulcanSensorDescription(
         key="unread_messages", native_unit_of_measurement="szt.",
         state_class=SensorStateClass.MEASUREMENT,
+        available_fn=lambda coord, pid: pid not in coord.messages_blocked,
         value=lambda p: p.unread_messages,
         attrs=lambda p: {"ostatnie": [
             f"{x.sent.strftime('%d.%m %H:%M') if x.sent else ''} {x.sender}: {x.subject}"
@@ -200,8 +232,7 @@ SENSORS: tuple[VulcanSensorDescription, ...] = (
         key="notes", native_unit_of_measurement="szt.",
         state_class=SensorStateClass.MEASUREMENT,
         value=lambda p: len(p.notes),
-        attrs=lambda p: {"pozytywne": sum(1 for n in p.notes if n.positive),
-                         "negatywne": sum(1 for n in p.notes if not n.positive)},
+        attrs=_notes_attrs,
     ),
     VulcanSensorDescription(
         key="lucky_number",
@@ -214,7 +245,9 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddC
     coord = entry.runtime_data
     entities: list[SensorEntity] = []
     for pupil_id in coord.data:
-        entities += [VulcanSensor(coord, pupil_id, d) for d in SENSORS]
+        entities += [
+            (VulcanNotesSensor if d.key == "notes" else VulcanSensor)(coord, pupil_id, d) for d in SENSORS
+        ]
         entities.append(VulcanLastSync(coord, pupil_id))
     async_add_entities(entities)
 
@@ -227,12 +260,22 @@ class VulcanSensor(VulcanEntity, SensorEntity):
         self.entity_description = description
 
     @property
+    def available(self) -> bool:
+        return super().available and self.entity_description.available_fn(self.coordinator, self.pupil_id)
+
+    @property
     def native_value(self):
         return self.entity_description.value(self.pupil) if self.pupil else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         return self.entity_description.attrs(self.pupil) if self.pupil else {}
+
+
+class VulcanNotesSensor(VulcanSensor):
+    """Uwagi: treść widać w encji, ale nie odkłada się w bazie historii."""
+
+    _unrecorded_attributes = frozenset({"uwagi"})
 
 
 class VulcanLastSync(VulcanEntity, SensorEntity):
@@ -256,4 +299,9 @@ class VulcanLastSync(VulcanEntity, SensorEntity):
         # tego warunku sensor straszyłby błędem sprzed godzin, gdy wszystko już działa
         ok = self.coordinator.last_update_success
         err = None if ok else self.coordinator.last_exception
-        return {"ok": ok, "blad": str(err) if err else None}
+        return {
+            "ok": ok,
+            "blad": str(err) if err else None,
+            # sensor wiadomości jest wtedy `unavailable` i nie ma atrybutów — powód tu
+            "skrzynka_blad": self.coordinator.messages_blocked.get(self.pupil_id),
+        }

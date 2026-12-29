@@ -153,13 +153,32 @@ def _target(hass: HomeAssistant, call: ServiceCall) -> tuple[VulcanCoordinator, 
         for acc in coord.accounts:
             p = acc["Pupil"]
             name = f"{p.get('FirstName', '')} {p.get('Surname', '')}".lower()
-            if not wanted or wanted in name or wanted in (str(p.get("Id")), str(p.get("LoginId"))):
+            # pełna nazwa urządzenia rozróżnia ucznia zapisanego do dwóch szkół
+            device = coord.device_name(acc).lower()
+            if not wanted or wanted in name or wanted in (str(p.get("Id")), str(p.get("LoginId")), device):
                 matches.append((coord, acc))
     if len(matches) != 1:
         raise ServiceValidationError(
             "nie znaleziono ucznia" if not matches else "kilku uczniów pasuje — podaj 'pupil'"
         )
     return matches[0]
+
+
+def _lesson_dict(l: m.Lesson) -> dict:
+    return {
+        "lekcja": l.position,
+        "od": l.start.strftime("%H:%M"),
+        "do": l.end.strftime("%H:%M"),
+        "przedmiot": l.subject,
+        "nauczyciel": l.teacher,
+        "sala": l.room,
+        "odwolana": l.cancelled,
+        "zmiana": l.changed,
+        "przeniesiona": l.moved,
+        "pierwotny_dzien": l.previous_day.isoformat() if l.previous_day else None,
+        "pierwotne_od": l.previous_start.strftime("%H:%M") if l.previous_start else None,
+        "pierwotne_do": l.previous_end.strftime("%H:%M") if l.previous_end else None,
+    }
 
 
 def _register_services(hass: HomeAssistant) -> None:
@@ -256,6 +275,8 @@ def _register_services(hass: HomeAssistant) -> None:
         pupil = (coord.data or {}).get(acc["Pupil"]["Id"])
         if pupil is None:
             raise HomeAssistantError("brak pobranych danych ucznia")
+        if powod := coord.messages_blocked.get(acc["Pupil"]["Id"]):
+            raise HomeAssistantError(f"skrzynka niedostępna: {powod}")
         szukaj = (call.data.get("search") or "").lower()
         wiadomosci = [
             msg for msg in pupil.messages
@@ -343,24 +364,23 @@ def _register_services(hass: HomeAssistant) -> None:
             surowe = await coord.api.schedule(rest, pid, dzien, dzien)
         except (ApiError, TransportError) as err:
             raise HomeAssistantError(str(err)) from err
-        lekcje = [l for l in m.parse_all(m.parse_lesson, surowe) if l.day == dzien]
+        swieze = m.parse_all(m.parse_lesson, surowe) + await coord.async_extra_lessons(rest, pid, dzien, dzien)
         # ta sama odpowiedź trafia do encji — usługa i sensory nie mogą mówić co innego
-        await coord.async_merge_day(pid, dzien, lekcje)
+        await coord.async_merge_day(pid, dzien, swieze)
+        uczen = (coord.data or {}).get(pid)
+        plan = sorted(uczen.lessons if uczen else swieze, key=lambda l: l.start)
+        dnia = [l for l in plan if l.day == dzien]
+        # Zajęcia dodatkowe osobno: nie mają numeru, a konsumenci `lekcje` po numerach
+        # wybierają lekcję i nauczyciela, do którego idzie wiadomość.
+        lekcje = sorted((l for l in dnia if not l.additional), key=lambda l: (l.position or 0, l.start))
         return {
             "data": dzien.isoformat(),
             "lekcji": len(lekcje),
-            "lekcje": [
-                {
-                    "lekcja": l.position,
-                    "od": l.start.strftime("%H:%M") if l.start else None,
-                    "do": l.end.strftime("%H:%M") if l.end else None,
-                    "przedmiot": l.subject,
-                    "nauczyciel": l.teacher,
-                    "sala": l.room,
-                    "odwolana": l.cancelled,
-                    "zmiana": l.changed,
-                }
-                for l in sorted(lekcje, key=lambda x: (x.position or 0, x.start or x.day))
+            "lekcje": [_lesson_dict(l) for l in lekcje],
+            "dodatkowe": [_lesson_dict(l) for l in dnia if l.additional],
+            "przeniesione_na_inny_dzien": [
+                {**_lesson_dict(l), "nowy_dzien": l.day.isoformat()}
+                for l in plan if l.previous_day == dzien and l.day != dzien
             ],
         }
 

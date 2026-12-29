@@ -74,6 +74,8 @@ Jeśli krok 5 nic nie skopiował, zaznacz całą zawartość strony myszką (`Ct
 
 Po chwili zobaczysz nowe urządzenie — jedno na każde dziecko na koncie, podpisane jego imieniem i nazwiskiem.
 
+**Dzieci w kilku szkołach** (albo jedno dziecko na przykład w podstawowej i muzycznej): jeśli szkoły należą do różnych jednostek eduVULCAN, kreator zapyta, którą dodać. Kolejną dodasz tak samo: wróć do kroku 2 po świeży tekst i jeszcze raz wybierz **Dodaj integrację**. Przy urządzeniach pojawi się wtedy nazwa szkoły. W usługach podaj w polu `pupil` pełną nazwę urządzenia, na przykład `Ala Testowa – Szkoła Muzyczna`.
+
 Wklejony tekst nie jest nigdzie zapisywany. Home Assistant wymienia go na własny klucz urządzenia i od tej pory posługuje się wyłącznie nim.
 
 ---
@@ -92,11 +94,11 @@ Wklejony tekst nie jest nigdzie zapisywany. Home Assistant wymienia go na własn
 | Ostatnia ocena | Najświeższą ocenę z przedmiotem i wagą |
 | Do usprawiedliwienia | Ile nieobecności i spóźnień czeka na usprawiedliwienie |
 | Nieprzeczytane wiadomości | Licznik, a w szczegółach nadawcy i tematy |
-| Uwagi | Liczbę uwag i pochwał |
+| Uwagi | Liczbę uwag i pochwał, a w szczegółach 10 najnowszych z datą, kategorią, treścią i nauczycielem — także tych sprzed instalacji integracji |
 | Szczęśliwy numerek | Dzisiejszy numerek, jeśli szkoła go losuje |
 | Ostatnia synchronizacja | Kiedy integracja ostatnio pytała serwer |
 
-**Dwa kalendarze**: plan lekcji (z zastępstwami i odwołaniami) oraz sprawdziany i zadania. Możesz je pokazać w standardowej karcie kalendarza.
+**Dwa kalendarze**: plan lekcji (z zastępstwami, odwołaniami, lekcjami przeniesionymi, zajęciami dodatkowymi i dniami wolnymi) oraz sprawdziany i zadania. Możesz je pokazać w standardowej karcie kalendarza.
 
 **Zdarzenia** — przy każdej nowości integracja wysyła w Home Assistancie zdarzenie `vulcan_dom_event`. Na nim buduje się powiadomienia: nowa ocena, nowa uwaga, nowa wiadomość, nowy sprawdzian, nowe zadanie, zmiana w planie, nieobecność do usprawiedliwienia. Pierwsze pobranie danych niczego nie wysyła, więc po instalacji nie dostaniesz lawiny powiadomień o całej historii.
 
@@ -106,6 +108,7 @@ Wklejony tekst nie jest nigdzie zapisywany. Home Assistant wymienia go na własn
 - `vulcan_dom.send_message` — wysyła wiadomość (wymaga usługi rozszerzonej).
 - `vulcan_dom.justify_absence` — usprawiedliwia nieobecność (wymaga usługi rozszerzonej).
 - `vulcan_dom.recipients` — listę osób, do których można napisać.
+- `vulcan_dom.schedule` — plan wybranego dnia: `lekcje`, osobno `dodatkowe` i `przeniesione_na_inny_dzien`.
 - `vulcan_dom.refresh` — pobiera dane natychmiast, nie czekając na kolejne odpytanie.
 
 > **Uwaga.** Wysłanie wiadomości i usprawiedliwienie działają od razu w prawdziwym dzienniku i nie da się ich cofnąć. W automatyzacjach wołaj je wyłącznie po potwierdzeniu — na przykład powiadomieniem z przyciskiem na telefonie.
@@ -143,8 +146,9 @@ Prostszy, gotowy do skopiowania pulpit jest w [`przyklady/dashboard-szkola/`](pr
 Ustawienia → Urządzenia i usługi → przy eduVULCAN kliknij **Konfiguruj**:
 
 - **Odpytywanie co (min)** — jak często integracja pyta serwer o nowości. Domyślnie 30 minut. Częściej niż co 15 minut nie ma sensu i niepotrzebnie obciąża szkolny serwer.
-- **Cisza nocna od / do godziny** — w tych godzinach integracja nie pobiera ocen, wiadomości ani frekwencji; sprawdza tylko plan lekcji, najwyżej raz na godzinę (jedno żądanie na dziecko), żeby odwołania i zastępstwa wpisane wieczorem na jutro nie czekały do rana. Wpisujesz pełną godzinę doby: `22` znaczy 22:00, `6` znaczy 6:00. Ustawienie obu pól na tę samą wartość wyłącza ciszę nocną.
+- **Cisza nocna od / do godziny** — w tych godzinach integracja nie pobiera ocen, wiadomości ani frekwencji; sprawdza tylko plan lekcji, najwyżej raz na godzinę (dwa żądania na dziecko), żeby odwołania i zastępstwa wpisane wieczorem na jutro nie czekały do rana. Wpisujesz pełną godzinę doby: `22` znaczy 22:00, `6` znaczy 6:00. Ustawienie obu pól na tę samą wartość wyłącza ciszę nocną.
 - **Limit wysyłek na dobę** — ile najwyżej wiadomości i usprawiedliwień można wysłać w ciągu doby. Bezpiecznik na wypadek błędu w automatyzacji.
+- **Zajęcia dodatkowe liczą się do pierwszej lekcji** — domyślnie wyłączone: kółka widać w kalendarzu, ale sensory „Pierwsza lekcja…” pokazują zwykłe lekcje. Włącz, jeśli budzik ma uwzględniać zajęcia przed lekcjami.
 
 ---
 
@@ -162,6 +166,8 @@ Ustawienia → Urządzenia i usługi → przy eduVULCAN kliknij **Konfiguruj**:
         - vulcan_dom_event
   ```
 
+- Encja „Uwagi” pokazuje w atrybutach treść 10 najnowszych uwag, ale integracja wyłącza ten atrybut z zapisu do bazy historii.
+
 ---
 
 ## Kiedy coś nie działa
@@ -174,7 +180,7 @@ Ustawienia → Urządzenia i usługi → przy eduVULCAN kliknij **Konfiguruj**:
 
 **Home Assistant prosi o ponowne dodanie danych.** eduVULCAN unieważnił klucz urządzenia, na przykład po zmianie hasła. Powtórz krok 2 i wklej świeży tekst.
 
-**Wysyłka wiadomości nie działa.** Ta funkcja wymaga na koncie usługi rozszerzonej (płatnej). Bez niej odczyt działa normalnie, a zapis zwraca błąd.
+**Wiadomości są „niedostępne” albo wysyłka nie działa.** Skrzynka wymaga na koncie usługi rozszerzonej (płatnej). Od listopada 2026 eduVULCAN bez niej blokuje nie tylko wysyłkę, ale też odczyt wiadomości. Sensor *Nieprzeczytane wiadomości* pokazuje wtedy „niedostępne” (a nie fałszywe zero), usługa `read_messages` zwraca błąd, a powód widać w atrybucie `skrzynka_blad` sensora *Ostatnia synchronizacja*. Pozostałe dane (plan, oceny, sprawdziany, frekwencja, uwagi) działają bez zmian.
 
 ---
 
@@ -260,6 +266,8 @@ Zasady: w repo wyłącznie dane syntetyczne — żadnych prawdziwych odpowiedzi 
 ---
 
 ## Podziękowania i licencja
+
+Kod do integracji dołożyli: [@lukskrodz](https://github.com/lukskrodz) (skale ocen, rodzeństwo na jednym koncie), [@PioterCH](https://github.com/PioterCH) (lekcje przeniesione, zajęcia dodatkowe, dni wolne) i [@wszybisty](https://github.com/wszybisty) (treść uwag, skrzynka bez usługi rozszerzonej). Dziękujemy!
 
 Licencja: **AGPL-3.0**.
 

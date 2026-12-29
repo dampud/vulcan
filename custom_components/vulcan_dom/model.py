@@ -142,6 +142,27 @@ class Lesson:
     changed: bool = False
     cancelled: bool = False
     change_note: str | None = None
+    change_type: int | None = None
+    previous_day: date | None = None
+    previous_start: datetime | None = None
+    previous_end: datetime | None = None
+    previous_position: int | None = None
+    additional: bool = False  # zajęcia dodatkowe (koło, wyrównawcze), bez numeru lekcji
+
+    @property
+    def moved(self) -> bool:
+        """Przeniesiona z innego terminu (pierwotny jest w `previous_*`)."""
+        return self.previous_start is not None
+
+
+@dataclass
+class FreeDay:
+    """Święto albo dzień wolny; zakres `first`–`last` włącznie."""
+
+    key: str
+    name: str
+    first: date
+    last: date
 
 
 @dataclass
@@ -239,6 +260,9 @@ class PupilData:
     login_id: int
     name: str
     lessons: list[Lesson] = field(default_factory=list)
+    free_days: list[FreeDay] = field(default_factory=list)
+    # czy zajęcia dodatkowe wyznaczają pierwszą lekcję i dzień nauki (opcja integracji)
+    extra_counts: bool = False
     exams: list[Exam] = field(default_factory=list)
     homework: list[Homework] = field(default_factory=list)
     grades: list[Grade] = field(default_factory=list)
@@ -250,14 +274,18 @@ class PupilData:
     # --- widoki dla encji ---
 
     def lessons_on(self, day: date) -> list[Lesson]:
-        return sorted((l for l in self.lessons if l.day == day and not l.cancelled), key=lambda l: l.start)
+        return sorted((l for l in self._obligatory() if l.day == day), key=lambda l: l.start)
+
+    def _obligatory(self) -> list[Lesson]:
+        """Lekcje, które się odbędą i liczą się do godziny przyjścia do szkoły."""
+        return [l for l in self.lessons if not l.cancelled and (self.extra_counts or not l.additional)]
 
     def first_lesson(self, day: date) -> Lesson | None:
         lessons = self.lessons_on(day)
         return lessons[0] if lessons else None
 
     def next_school_day(self, after: date) -> date | None:
-        days = sorted({l.day for l in self.lessons if l.day > after and not l.cancelled})
+        days = sorted({l.day for l in self._obligatory() if l.day > after})
         return days[0] if days else None
 
     def upcoming_exams(self, today: date) -> list[Exam]:
@@ -265,7 +293,9 @@ class PupilData:
 
     def changes_between(self, start: date, end: date) -> list[Lesson]:
         return sorted(
-            (l for l in self.lessons if start <= l.day <= end and (l.changed or l.cancelled)),
+            # lekcja zabrana z tego okna na później też jest zmianą w tym oknie
+            (l for l in self.lessons if (l.changed or l.cancelled)
+             and (start <= l.day <= end or (l.previous_day and start <= l.previous_day <= end))),
             key=lambda l: l.start,
         )
 
@@ -344,9 +374,85 @@ class PupilData:
 # --- parsery -----------------------------------------------------------------
 
 
+def _position(raw: dict, slot: dict) -> int | None:
+    """Numer lekcji. Zajęcia dodatkowe mają techniczne -1, czyli brak numeru."""
+    position = slot.get("Position")
+    if raw.get("Additional") and (position or 0) <= 0:
+        return None
+    return position
+
+
+def parse_free_day(raw: dict) -> FreeDay | None:
+    first, last = to_date(raw.get("From")), to_date(raw.get("To"))
+    if not first or not last or last < first:
+        return None
+    return FreeDay(key=f"F{raw.get('Id')}", name=raw.get("Name") or "Dzień wolny", first=first, last=last)
+
+
 def parse_lesson(raw: dict) -> Lesson | None:
     sub = raw.get("Substitution") or None
-    slot = (sub or {}).get("TimeSlot") or raw.get("TimeSlot") or {}
+    original_slot = raw.get("TimeSlot") or {}
+    moved_slot = (sub or {}).get("TimeSlot") or {}
+    change = raw.get("Change") or {}
+    change_type = change.get("Type")
+    is_move = bool(sub) and str(change_type) == "3"
+
+    # Type 3 represents a lesson moved to a different slot. The API keeps the
+    # original slot on the lesson and puts the destination in Substitution.
+    # Preserve both so the calendar can show the cancellation and moved lesson.
+    original_day = to_date(raw.get("DateAt"))
+    destination_day = (
+        to_date((sub or {}).get("ChangeDateAt"))
+        or to_date((sub or {}).get("DateAt"))
+        or original_day
+    )
+    original_start_t = to_time(original_slot.get("Start"))
+    original_end_t = to_time(original_slot.get("End"))
+    moved_start_t = to_time(moved_slot.get("Start"))
+    moved_end_t = to_time(moved_slot.get("End"))
+    if (
+        is_move
+        and original_day
+        and destination_day
+        and original_start_t
+        and original_end_t
+        and moved_start_t
+        and moved_end_t
+    ):
+        original_start = datetime.combine(original_day, original_start_t, TZ)
+        original_end = datetime.combine(original_day, original_end_t, TZ)
+        moved_start = datetime.combine(destination_day, moved_start_t, TZ)
+        moved_end = datetime.combine(destination_day, moved_end_t, TZ)
+        if (original_day, original_start, original_end) != (destination_day, moved_start, moved_end):
+            subject = _name(sub.get("Subject")) or _name(raw.get("Subject")) or raw.get("Event") or "Zajęcia"
+            teacher = _teacher(sub.get("TeacherPrimary")) or _teacher(raw.get("TeacherPrimary"))
+            room = _name(sub.get("Room"), "Code") or _name(raw.get("Room"), "Code")
+            group = _name(raw.get("Distribution"))
+            note = "; ".join(
+                filter(None, [sub.get("PupilNote"), sub.get("Reason"), sub.get("TeacherAbsenceEffectName"), sub.get("Description")])
+            ) or None
+            return Lesson(
+                key=f"L{raw.get('Id')}-{destination_day.isoformat()}",
+                day=destination_day,
+                start=moved_start,
+                end=moved_end,
+                position=_position(raw, moved_slot) or _position(raw, original_slot),
+                subject=subject,
+                teacher=teacher,
+                room=room,
+                group=group,
+                changed=True,
+                cancelled=bool(sub.get("ClassAbsence")),
+                change_note=note,
+                change_type=3,
+                previous_day=original_day,
+                previous_start=original_start,
+                previous_end=original_end,
+                previous_position=_position(raw, original_slot),
+                additional=bool(raw.get("Additional")),
+            )
+
+    slot = moved_slot or original_slot
     day = to_date((sub or {}).get("ChangeDateAt")) or to_date(raw.get("DateAt"))
     start_t, end_t = to_time(slot.get("Start")), to_time(slot.get("End"))
     if not day or not start_t or not end_t:
@@ -369,7 +475,7 @@ def parse_lesson(raw: dict) -> Lesson | None:
         day=day,
         start=datetime.combine(day, start_t, TZ),
         end=datetime.combine(day, end_t, TZ),
-        position=slot.get("Position"),
+        position=_position(raw, slot),
         subject=subject,
         teacher=teacher,
         room=room,
@@ -377,6 +483,8 @@ def parse_lesson(raw: dict) -> Lesson | None:
         changed=sub is not None,
         cancelled=cancelled,
         change_note=note,
+        change_type=change_type,
+        additional=bool(raw.get("Additional")),
     )
 
 
@@ -595,7 +703,11 @@ def new_items(previous: set[str], items: list, key=lambda x: x.key) -> list:
 
 def lesson_change_key(lesson: Lesson) -> str:
     """Klucz zmiany w planie — nowe zastępstwo albo jego modyfikacja."""
-    return f"{lesson.key}|{lesson.cancelled}|{lesson.subject}|{lesson.teacher}|{lesson.room}"
+    key = f"{lesson.key}|{lesson.cancelled}|{lesson.subject}|{lesson.teacher}|{lesson.room}"
+    # Termin dokładamy tylko lekcjom przeniesionym. Gdyby trafił do każdego klucza,
+    # po aktualizacji wszystkie znane już zastępstwa wyglądałyby na nowe i wysłałyby
+    # zdarzenia drugi raz.
+    return f"{key}|{lesson.start.isoformat()}|{lesson.end.isoformat()}" if lesson.moved else key
 
 
 def window(today: date, back: int, ahead: int) -> tuple[date, date]:

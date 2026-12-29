@@ -11,10 +11,14 @@ CONF_SCAN_INTERVAL = "scan_interval"
 CONF_QUIET_START = "quiet_start"
 CONF_QUIET_END = "quiet_end"
 CONF_WRITE_LIMIT = "write_limit"
+CONF_EXTRA_FIRST = "extra_first"
+# wpis z konta z kilkoma szkołami: nazwa szkoły przy uczniu, identyfikatory z tenantem
+CONF_MULTI_UNIT = "multi_unit"
 
 DEFAULT_SCAN_INTERVAL = 30  # minuty
 DEFAULT_QUIET_START = 22  # godzina — bez odpytywania od
 DEFAULT_QUIET_END = 6  # do
+DEFAULT_EXTRA_FIRST = False  # zajęcia dodatkowe nie przesuwają „pierwszej lekcji”
 DEFAULT_WRITE_LIMIT = 10  # wysłanych wiadomości/usprawiedliwień na dobę
 
 # okna pobierania (dni wstecz, dni naprzód)

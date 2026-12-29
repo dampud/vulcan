@@ -86,6 +86,7 @@ async def test_zmiana_w_planie_daje_zdarzenie(hass, entry, setup_entry, zdarzeni
 
 
 PLAN = "mobile/schedule/withchanges/byPupil"
+DODATKOWE = "mobile/schedule/extra/withchanges/byPupil"
 
 
 async def test_cisza_nocna_wstrzymuje_odpytywanie(hass, entry, setup_entry, frozen_time):
@@ -111,7 +112,8 @@ async def test_cisza_nocna_pobiera_tylko_plan_co_godzine(hass, entry, setup_entr
     frozen_time.move_to(f"{dane.DZIS.isoformat()} 23:30:00+02:00")
     await odswiez(hass, entry)
     nowe = setup_entry.calls[przed:]
-    assert nowe and {c["path"] for c in nowe} == {PLAN}  # sam plan, bez ocen, skrzynki itd.
+    # sam plan (z zajęciami dodatkowymi), bez ocen, skrzynki itd.
+    assert nowe and {c["path"] for c in nowe} == {PLAN, DODATKOWE}
     zmiany = [z for z in zdarzenia if z["type"] == "schedule_change"]
     assert len(zmiany) == 1 and zmiany[0]["cancelled"] is True
     assert any(l.cancelled for l in entry.runtime_data.data[dane.PUPIL_ID].lessons)
@@ -124,7 +126,7 @@ async def test_cisza_nocna_pobiera_tylko_plan_co_godzine(hass, entry, setup_entr
     # po godzinie znowu sam plan
     frozen_time.move_to(f"{dane.JUTRO.isoformat()} 00:31:00+02:00")
     await odswiez(hass, entry)
-    assert {c["path"] for c in setup_entry.calls[po_planie:]} == {PLAN}
+    assert {c["path"] for c in setup_entry.calls[po_planie:]} == {PLAN, DODATKOWE}
 
 
 async def test_blad_planu_w_ciszy_nie_psuje_encji(hass, entry, setup_entry, frozen_time):
@@ -258,3 +260,48 @@ async def test_bledna_kategoria_nie_wywraca_odswiezenia(hass, entry, setup_entry
     assert uczen.lessons and uczen.attendance   # plan i frekwencja nietknięte
     assert uczen.grades == []                   # same oceny puste
     assert hass.states.get("sensor.ala_testowa_ostatnia_synchronizacja").attributes["blad"] is None
+
+
+SKRZYNKA = "mobile/messages/received/byBox"
+WIADOMOSCI = "sensor.ala_testowa_nieprzeczytane_wiadomosci"
+SYNC = "sensor.ala_testowa_ostatnia_synchronizacja"
+
+
+async def test_skrzynka_bez_uslugi_rozszerzonej_daje_niedostepny_sensor(hass, entry, setup_entry):
+    """Kod 111 (EDUVULCAN_PREMIUM) to brak dostępu, nie brak wiadomości — zero byłoby kłamstwem."""
+    setup_entry.fail[SKRZYNKA] = (200, 111)
+    await odswiez(hass, entry)
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.runtime_data.last_update_success is True
+    assert hass.states.get(WIADOMOSCI).state == "unavailable"
+    assert hass.states.get("sensor.ala_testowa_ostatnia_ocena").state != "unavailable"
+    powod = hass.states.get(SYNC).attributes["skrzynka_blad"]
+    assert "usługi rozszerzonej" in powod and "111" in powod
+
+
+async def test_skrzynka_wraca_po_odblokowaniu(hass, entry, setup_entry):
+    setup_entry.fail[SKRZYNKA] = (200, 111)
+    await odswiez(hass, entry)
+    del setup_entry.fail[SKRZYNKA]
+    await odswiez(hass, entry)
+    stan = hass.states.get(WIADOMOSCI)
+    assert stan.state not in ("unavailable", "unknown")
+    assert int(stan.state) == entry.runtime_data.data[dane.PUPIL_ID].unread_messages
+    assert hass.states.get(SYNC).attributes["skrzynka_blad"] is None
+
+
+async def test_przejsciowa_awaria_skrzynki_nie_blokuje_sensora(hass, entry, setup_entry):
+    przed = hass.states.get(WIADOMOSCI).state
+    setup_entry.fail[SKRZYNKA] = (502, 0)
+    await odswiez(hass, entry)
+    assert hass.states.get(WIADOMOSCI).state == przed
+    assert hass.states.get(SYNC).attributes["skrzynka_blad"] is None
+
+
+async def test_blokada_skrzynki_logowana_raz(hass, entry, setup_entry, caplog):
+    setup_entry.fail[SKRZYNKA] = (200, 111)
+    await odswiez(hass, entry)
+    await odswiez(hass, entry)
+    await odswiez(hass, entry)
+    ostrzezenia = [r for r in caplog.records if r.levelname == "WARNING" and "skrzynk" in r.getMessage().lower()]
+    assert len(ostrzezenia) == 1
