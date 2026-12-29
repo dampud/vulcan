@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -16,9 +16,13 @@ from homeassistant.util import dt as dt_util
 
 from . import model as m
 from .const import (
+    CONF_EXTRA_FIRST,
+    CONF_MULTI_UNIT,
     CONF_QUIET_END,
     CONF_QUIET_START,
     CONF_SCAN_INTERVAL,
+    CONF_TENANT,
+    DEFAULT_EXTRA_FIRST,
     DEFAULT_QUIET_END,
     DEFAULT_QUIET_START,
     DEFAULT_SCAN_INTERVAL,
@@ -59,6 +63,15 @@ def _short(text: str | None) -> str:
     return text if len(text) <= EVENT_TEXT_LIMIT else text[: EVENT_TEXT_LIMIT - 1] + "…"
 
 
+def pupil_name(acc: dict) -> str:
+    pupil = acc.get("Pupil") or {}
+    return f"{pupil.get('FirstName', '')} {pupil.get('Surname', '')}".strip()
+
+
+def unit_name(acc: dict) -> str | None:
+    return (acc.get("ConstituentUnit") or {}).get("Name") or (acc.get("Unit") or {}).get("Name")
+
+
 class VulcanCoordinator(DataUpdateCoordinator[dict[int, m.PupilData]]):
     """Dane wszystkich uczniów z jednego konta (klucz: Pupil.Id).
 
@@ -92,6 +105,7 @@ class VulcanCoordinator(DataUpdateCoordinator[dict[int, m.PupilData]]):
         # tej integracji, tylko całego startu HA. Wiadomości dociągamy zaraz po
         # starcie, w tle (patrz enable_messages()).
         self._skip_messages = True
+        self._dodatki_padly: set[tuple[str, int]] = set()
         self.last_sync = None
         self.last_schedule_sync = None
         self.force_next = False
@@ -137,7 +151,7 @@ class VulcanCoordinator(DataUpdateCoordinator[dict[int, m.PupilData]]):
         return last is None or dt_util.utcnow() - last >= QUIET_SCHEDULE_EVERY
 
     async def _refresh_schedule_only(self) -> dict[int, m.PupilData]:
-        """Sam plan z zastępstwami — jedno żądanie na ucznia, reszta danych bez zmian."""
+        """Sam plan z zastępstwami i zajęciami dodatkowymi, reszta danych bez zmian."""
         today = dt_util.now().date()
         s_from, s_to = m.window(today, *WINDOW_SCHEDULE)
         data = dict(self.data)
@@ -147,17 +161,15 @@ class VulcanCoordinator(DataUpdateCoordinator[dict[int, m.PupilData]]):
             if pupil_id not in data or not unit.get("RestURL"):
                 continue
             try:
-                raw, free_days = await asyncio.gather(
-                    self.api.schedule(unit["RestURL"], pupil_id, s_from, s_to),
-                    self.api.vacations(unit["RestURL"], pupil_id, s_from, s_to, acc["ConstituentUnit"]["Id"]),
-                )
+                raw = await self.api.schedule(unit["RestURL"], pupil_id, s_from, s_to)
             except AuthError as err:
                 raise ConfigEntryAuthFailed(f"urządzenie odrzucone przez eduVULCAN: {err}") from err
             except (TransportError, ApiError) as err:
                 # nocny dodatek — błąd nie psuje encji, spróbujemy przy kolejnym przebiegu
                 _LOGGER.debug("plan w ciszy nocnej nie pobrany: %s", err)
                 return self.data
-            data[pupil_id] = replace(data[pupil_id], lessons=m.parse_all(m.parse_lesson, raw), free_days=free_days)
+            extra = await self.async_extra_lessons(unit["RestURL"], pupil_id, s_from, s_to)
+            data[pupil_id] = replace(data[pupil_id], lessons=m.parse_all(m.parse_lesson, raw) + extra)
         self.last_schedule_sync = dt_util.utcnow()
         await self._detect_changes(data)
         return data
@@ -171,7 +183,10 @@ class VulcanCoordinator(DataUpdateCoordinator[dict[int, m.PupilData]]):
         if not self.data or pupil_id not in self.data:
             return
         pupil = self.data[pupil_id]
-        reszta = [l for l in pupil.lessons if l.day != day and l.previous_day != day]
+        # Zastępujemy lekcje, które pierwotnie były tego dnia. Przeniesione tu z innego
+        # dnia zostają, jeśli odpowiedź ich nie zawiera: serwer filtruje po dacie pierwotnej.
+        klucze = {l.key for l in lessons}
+        reszta = [l for l in pupil.lessons if l.key not in klucze and (l.previous_day or l.day) != day]
         nowe = sorted(reszta + list(lessons), key=lambda l: l.start)
         if nowe == sorted(pupil.lessons, key=lambda l: l.start):
             return
@@ -197,9 +212,10 @@ class VulcanCoordinator(DataUpdateCoordinator[dict[int, m.PupilData]]):
         async def none():
             return None
 
-        schedule, free_days, exams, homework, grades, notes, messages, attendance = await asyncio.gather(
+        schedule, extra, free_days, exams, homework, grades, notes, messages, attendance = await asyncio.gather(
             self.api.schedule(rest, pid, s_from, s_to),
-            self.api.vacations(rest, pid, s_from, s_to, acc["ConstituentUnit"]["Id"]),
+            self.async_extra_lessons(rest, pid, s_from, s_to),
+            self._fetch_free_days(acc, rest, pid, s_from, s_to),
             self._osobno("sprawdziany", self.api.exams(rest, pid, e_from, e_to), []),
             self._osobno("zadania", self.api.homework(rest, pid, h_from, h_to), []),
             self._osobno(
@@ -216,7 +232,8 @@ class VulcanCoordinator(DataUpdateCoordinator[dict[int, m.PupilData]]):
             pupil_id=pid,
             login_id=login_id,
             name=f"{pupil.get('FirstName', '')} {pupil.get('Surname', '')}".strip(),
-            lessons=m.parse_all(m.parse_lesson, schedule),
+            lessons=m.parse_all(m.parse_lesson, schedule) + extra,
+            extra_counts=bool(self.config_entry.options.get(CONF_EXTRA_FIRST, DEFAULT_EXTRA_FIRST)),
             free_days=free_days,
             exams=m.parse_all(m.parse_exam, exams),
             homework=m.parse_all(m.parse_homework, homework),
@@ -226,6 +243,41 @@ class VulcanCoordinator(DataUpdateCoordinator[dict[int, m.PupilData]]):
             messages=messages,
             lucky_number=await self._fetch_lucky(acc, rest, pid, today),
         )
+
+    async def _dodatek(self, nazwa: str, pid: int, coro) -> list | None:
+        """Źródło, którego szkoła może nie wystawiać: None = nie udało się, zostaw to, co było.
+
+        Nie może wywrócić planu lekcji ani zasypać dziennika — ostrzegamy raz, do czasu
+        aż znów zadziała.
+        """
+        try:
+            wynik = await coro
+        except (ApiError, TransportError) as err:
+            nowy = (nazwa, pid) not in self._dodatki_padly
+            self._dodatki_padly.add((nazwa, pid))
+            _LOGGER.log(logging.WARNING if nowy else logging.DEBUG,
+                        "Nie udało się pobrać: %s (%s) — reszta danych bez zmian", nazwa, err)
+            return None
+        self._dodatki_padly.discard((nazwa, pid))
+        return wynik
+
+    async def async_extra_lessons(self, rest: str, pid: int, od: date, do: date) -> list[m.Lesson]:
+        """Zajęcia dodatkowe z podanych dni; przy błędzie te, które już znamy."""
+        raw = await self._dodatek("zajęcia dodatkowe", pid, self.api.schedule_extra(rest, pid, od, do))
+        if raw is not None:
+            return m.parse_all(m.parse_lesson, raw)
+        stare = (self.data or {}).get(pid)
+        return [l for l in stare.lessons if l.additional and od <= (l.previous_day or l.day) <= do] if stare else []
+
+    async def _fetch_free_days(self, acc: dict, rest: str, pid: int, od: date, do: date) -> list[m.FreeDay]:
+        constituent = (acc.get("ConstituentUnit") or {}).get("Id")
+        if constituent is None:
+            return []
+        raw = await self._dodatek("dni wolne", pid, self.api.vacations(rest, pid, od, do, constituent))
+        if raw is not None:
+            return m.parse_all(m.parse_free_day, raw)
+        stare = (self.data or {}).get(pid)
+        return stare.free_days if stare else []
 
     async def _fetch_lucky(self, acc: dict, rest: str, pid: int, today) -> int | None:
         constituent = (acc.get("ConstituentUnit") or {}).get("Id")
@@ -316,6 +368,22 @@ class VulcanCoordinator(DataUpdateCoordinator[dict[int, m.PupilData]]):
     def account_for(self, pupil_id: int) -> dict:
         return next(a for a in self.accounts if a["Pupil"]["Id"] == pupil_id)
 
+    def pupil_key(self, pupil_id: int) -> str:
+        """Podstawa identyfikatorów encji i urządzenia.
+
+        Każda jednostka (tenant) numeruje uczniów po swojemu, więc przy kilku wpisach
+        samo Pupil.Id mogłoby się powtórzyć. Wpisy jednoszkolne zostają przy dawnym kluczu.
+        """
+        data = self.config_entry.data
+        return f"{data[CONF_TENANT]}-{pupil_id}" if data.get(CONF_MULTI_UNIT) else str(pupil_id)
+
+    def device_name(self, acc: dict) -> str:
+        """Imię i nazwisko, a przy uczniu w kilku szkołach także nazwa szkoły."""
+        name = pupil_name(acc)
+        powtorka = sum(1 for a in self.accounts if pupil_name(a) == name) > 1
+        unit = unit_name(acc)
+        return f"{name} – {unit}" if unit and (powtorka or self.config_entry.data.get(CONF_MULTI_UNIT)) else name
+
     # --- nowości → zdarzenia -------------------------------------------------
 
     async def _detect_changes(self, data: dict[int, m.PupilData]) -> None:
@@ -379,7 +447,7 @@ class VulcanCoordinator(DataUpdateCoordinator[dict[int, m.PupilData]]):
             data = {"type": "schedule_change", "subject": item.subject, "date": item.day.isoformat(),
                     "lesson": item.position, "start": item.start.isoformat(), "cancelled": item.cancelled,
                     "teacher": item.teacher, "room": item.room, "note": item.change_note,
-                    "change_type": item.change_type,
+                    "additional": item.additional, "moved": item.moved,
                     "previous_start": item.previous_start.isoformat() if item.previous_start else None,
                     "previous_end": item.previous_end.isoformat() if item.previous_end else None}
         self.hass.bus.async_fire(EVENT, {**base, **data})

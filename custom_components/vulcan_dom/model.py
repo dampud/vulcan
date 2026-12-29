@@ -147,7 +147,22 @@ class Lesson:
     previous_start: datetime | None = None
     previous_end: datetime | None = None
     previous_position: int | None = None
-    additional: bool = False
+    additional: bool = False  # zajęcia dodatkowe (koło, wyrównawcze), bez numeru lekcji
+
+    @property
+    def moved(self) -> bool:
+        """Przeniesiona z innego terminu (pierwotny jest w `previous_*`)."""
+        return self.previous_start is not None
+
+
+@dataclass
+class FreeDay:
+    """Święto albo dzień wolny; zakres `first`–`last` włącznie."""
+
+    key: str
+    name: str
+    first: date
+    last: date
 
 
 @dataclass
@@ -245,7 +260,9 @@ class PupilData:
     login_id: int
     name: str
     lessons: list[Lesson] = field(default_factory=list)
-    free_days: list[dict] = field(default_factory=list)
+    free_days: list[FreeDay] = field(default_factory=list)
+    # czy zajęcia dodatkowe wyznaczają pierwszą lekcję i dzień nauki (opcja integracji)
+    extra_counts: bool = False
     exams: list[Exam] = field(default_factory=list)
     homework: list[Homework] = field(default_factory=list)
     grades: list[Grade] = field(default_factory=list)
@@ -257,14 +274,18 @@ class PupilData:
     # --- widoki dla encji ---
 
     def lessons_on(self, day: date) -> list[Lesson]:
-        return sorted((l for l in self.lessons if l.day == day and not l.cancelled), key=lambda l: l.start)
+        return sorted((l for l in self._obligatory() if l.day == day), key=lambda l: l.start)
+
+    def _obligatory(self) -> list[Lesson]:
+        """Lekcje, które się odbędą i liczą się do godziny przyjścia do szkoły."""
+        return [l for l in self.lessons if not l.cancelled and (self.extra_counts or not l.additional)]
 
     def first_lesson(self, day: date) -> Lesson | None:
         lessons = self.lessons_on(day)
         return lessons[0] if lessons else None
 
     def next_school_day(self, after: date) -> date | None:
-        days = sorted({l.day for l in self.lessons if l.day > after and not l.cancelled})
+        days = sorted({l.day for l in self._obligatory() if l.day > after})
         return days[0] if days else None
 
     def upcoming_exams(self, today: date) -> list[Exam]:
@@ -272,7 +293,9 @@ class PupilData:
 
     def changes_between(self, start: date, end: date) -> list[Lesson]:
         return sorted(
-            (l for l in self.lessons if start <= l.day <= end and (l.changed or l.cancelled)),
+            # lekcja zabrana z tego okna na później też jest zmianą w tym oknie
+            (l for l in self.lessons if (l.changed or l.cancelled)
+             and (start <= l.day <= end or (l.previous_day and start <= l.previous_day <= end))),
             key=lambda l: l.start,
         )
 
@@ -351,6 +374,21 @@ class PupilData:
 # --- parsery -----------------------------------------------------------------
 
 
+def _position(raw: dict, slot: dict) -> int | None:
+    """Numer lekcji. Zajęcia dodatkowe mają techniczne -1, czyli brak numeru."""
+    position = slot.get("Position")
+    if raw.get("Additional") and (position or 0) <= 0:
+        return None
+    return position
+
+
+def parse_free_day(raw: dict) -> FreeDay | None:
+    first, last = to_date(raw.get("From")), to_date(raw.get("To"))
+    if not first or not last or last < first:
+        return None
+    return FreeDay(key=f"F{raw.get('Id')}", name=raw.get("Name") or "Dzień wolny", first=first, last=last)
+
+
 def parse_lesson(raw: dict) -> Lesson | None:
     sub = raw.get("Substitution") or None
     original_slot = raw.get("TimeSlot") or {}
@@ -364,8 +402,8 @@ def parse_lesson(raw: dict) -> Lesson | None:
     # Preserve both so the calendar can show the cancellation and moved lesson.
     original_day = to_date(raw.get("DateAt"))
     destination_day = (
-        to_date((sub or {}).get("DateAt"))
-        or to_date((sub or {}).get("ChangeDateAt"))
+        to_date((sub or {}).get("ChangeDateAt"))
+        or to_date((sub or {}).get("DateAt"))
         or original_day
     )
     original_start_t = to_time(original_slot.get("Start"))
@@ -398,7 +436,7 @@ def parse_lesson(raw: dict) -> Lesson | None:
                 day=destination_day,
                 start=moved_start,
                 end=moved_end,
-                position=moved_slot.get("Position") or original_slot.get("Position"),
+                position=_position(raw, moved_slot) or _position(raw, original_slot),
                 subject=subject,
                 teacher=teacher,
                 room=room,
@@ -410,7 +448,8 @@ def parse_lesson(raw: dict) -> Lesson | None:
                 previous_day=original_day,
                 previous_start=original_start,
                 previous_end=original_end,
-                previous_position=original_slot.get("Position"),
+                previous_position=_position(raw, original_slot),
+                additional=bool(raw.get("Additional")),
             )
 
     slot = moved_slot or original_slot
@@ -436,7 +475,7 @@ def parse_lesson(raw: dict) -> Lesson | None:
         day=day,
         start=datetime.combine(day, start_t, TZ),
         end=datetime.combine(day, end_t, TZ),
-        position=slot.get("Position") if (slot.get("Position") or 0) > 0 else None,
+        position=_position(raw, slot),
         subject=subject,
         teacher=teacher,
         room=room,
@@ -664,10 +703,11 @@ def new_items(previous: set[str], items: list, key=lambda x: x.key) -> list:
 
 def lesson_change_key(lesson: Lesson) -> str:
     """Klucz zmiany w planie — nowe zastępstwo albo jego modyfikacja."""
-    return (
-        f"{lesson.key}|{lesson.start.isoformat()}|{lesson.end.isoformat()}|"
-        f"{lesson.cancelled}|{lesson.subject}|{lesson.teacher}|{lesson.room}"
-    )
+    key = f"{lesson.key}|{lesson.cancelled}|{lesson.subject}|{lesson.teacher}|{lesson.room}"
+    # Termin dokładamy tylko lekcjom przeniesionym. Gdyby trafił do każdego klucza,
+    # po aktualizacji wszystkie znane już zastępstwa wyglądałyby na nowe i wysłałyby
+    # zdarzenia drugi raz.
+    return f"{key}|{lesson.start.isoformat()}|{lesson.end.isoformat()}" if lesson.moved else key
 
 
 def window(today: date, back: int, ahead: int) -> tuple[date, date]:

@@ -8,6 +8,13 @@
           "ap_json": "Dane z eduvulcan.pl/api/ap"
         }
       },
+      "unit": {
+        "title": "eduVULCAN — wybór szkoły",
+        "description": "Na tym koncie są uczniowie w kilku jednostkach. Wybierz jedną. Kolejną dodasz, uruchamiając „Dodaj integrację” jeszcze raz i wklejając świeże dane z eduvulcan.pl/api/ap.",
+        "data": {
+          "tenant": "Jednostka"
+        }
+      },
       "reauth_confirm": {
         "title": "eduVULCAN — ponowna rejestracja",
         "description": "eduVULCAN odrzucił urządzenie. Wklej świeże dane z https://eduvulcan.pl/api/ap (jak przy pierwszej konfiguracji).",
@@ -18,7 +25,6 @@
     },
     "error": {
       "invalid_ap": "To nie są poprawne dane z eduvulcan.pl/api/ap (albo zgody nie są zaakceptowane).",
-      "multiple_units": "Konto ma uczniów w kilku jednostkach — jeszcze nieobsługiwane.",
       "rejected": "eduVULCAN odrzucił rejestrację. Pobierz świeże dane i spróbuj ponownie.",
       "cannot_connect": "Brak połączenia z eduVULCAN.",
       "no_pupils": "Na koncie nie ma uczniów."
@@ -37,13 +43,15 @@
           "scan_interval": "Odpytywanie co (min)",
           "quiet_start": "Cisza nocna od godziny (0–23)",
           "quiet_end": "Cisza nocna do godziny (0–23)",
-          "write_limit": "Limit wysyłek na dobę"
+          "write_limit": "Limit wysyłek na dobę",
+          "extra_first": "Zajęcia dodatkowe liczą się do pierwszej lekcji"
         },
         "data_description": {
           "scan_interval": "Co ile minut integracja pyta eduVULCAN o nowe dane. Poza ciszą nocną.",
           "quiet_start": "Pełna godzina doby, od której integracja przestaje odpytywać: 22 znaczy 22:00. Zakres 0–23.",
           "quiet_end": "Pełna godzina doby, o której znowu zaczyna: 6 znaczy 6:00. Ta sama wartość co początek wyłącza ciszę nocną.",
-          "write_limit": "Ile najwyżej wiadomości i usprawiedliwień można wysłać w ciągu doby. Bezpiecznik przed pętlą w automatyzacji."
+          "write_limit": "Ile najwyżej wiadomości i usprawiedliwień można wysłać w ciągu doby. Bezpiecznik przed pętlą w automatyzacji.",
+          "extra_first": "Po włączeniu kółko przed lekcjami przesuwa sensory „Pierwsza lekcja…”, a dzień z samymi zajęciami dodatkowymi jest dniem nauki. W kalendarzu zajęcia widać zawsze."
         }
       }
     }
@@ -200,7 +208,7 @@
     },
     "schedule": {
       "name": "Plan dnia",
-      "description": "Zwraca plan jednego dnia prosto z serwera: numer lekcji, godziny, przedmiot, nauczyciel, sala, odwołanie i zastępstwo. Ten sam plan trafia od razu do encji (sensory, kalendarz).",
+      "description": "Zwraca plan jednego dnia prosto z serwera: numer lekcji, godziny, przedmiot, nauczyciel, sala, odwołanie i zastępstwo; osobno zajęcia dodatkowe i lekcje przeniesione na inny dzień. Ten sam plan trafia od razu do encji (sensory, kalendarz).",
       "fields": {
         "pupil": {
           "name": "Uczeń",

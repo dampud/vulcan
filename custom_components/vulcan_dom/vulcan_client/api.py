@@ -10,7 +10,6 @@ modele dokładamy, gdy zobaczymy realne dane.
 
 from __future__ import annotations
 
-import asyncio
 from datetime import date, datetime
 from typing import Any
 
@@ -28,6 +27,34 @@ MAX_PAGES = 40  # bezpiecznik: 40 × 500 = 20 000 rekordów na jedno pobranie
 def _sync(**params: Any) -> dict[str, Any]:
     """Parametry pełnej synchronizacji (jak aplikacja przy pierwszym pobraniu)."""
     return {**params, "lastSyncDate": EPOCH, "lastId": INT_MIN, "pageSize": PAGE}
+
+
+def _normalize_extra(item: dict) -> dict:
+    """Rekord zajęć dodatkowych → kształt lekcji.
+
+    Zajęcia mają osobny schemat (opis zamiast przedmiotu, `Teacher` zamiast
+    `TeacherPrimary`, godziny zmiany wprost w `Substitution`) i własną numerację Id,
+    stąd przedrostek `extra-` — bez niego Id mogłoby się pokryć z Id zwykłej lekcji.
+    """
+    name = (item.get("SchedulePupilDescription") or item.get("ScheduleDescription")
+            or item.get("ExtraDescription") or "Zajęcia dodatkowe")
+    sub = item.get("Substitution")
+    moved = bool(sub) and bool(sub.get("TimeStart") or sub.get("DateAt"))
+    out = {
+        **item, "Id": f"extra-{item.get('Id')}", "Additional": True,
+        "Subject": {"Name": name}, "TeacherPrimary": item.get("Teacher"),
+        "Change": {"Type": 3} if moved else None,
+    }
+    if sub:
+        old_slot = item.get("TimeSlot") or {}
+        day = sub.get("DateAt") or sub.get("LessonDateAt") or item.get("DateAt")
+        out["Substitution"] = {
+            **sub, "TeacherPrimary": sub.get("Teacher") or item.get("Teacher"),
+            "Subject": out["Subject"], "DateAt": day, "ChangeDateAt": day,
+            "TimeSlot": {"Start": sub.get("TimeStart") or old_slot.get("Start"),
+                         "End": sub.get("TimeEnd") or old_slot.get("End"), "Position": None},
+        }
+    return out
 
 
 class VulcanApi:
@@ -116,33 +143,18 @@ class VulcanApi:
 
     async def schedule(self, rest_url: str, pupil_id: int, date_from: date, date_to: date) -> list[dict]:
         """Plan z zastępstwami."""
-        query = _sync(pupilId=pupil_id, dateFrom=date_from, dateTo=date_to)
-        regular, extra = await asyncio.gather(
-            self._get_paged(rest_url, "mobile/schedule/withchanges/byPupil", pupil_id, **query),
-            self._get_paged(rest_url, "mobile/schedule/extra/withchanges/byPupil", pupil_id, **query),
+        return await self._get_paged(
+            rest_url, "mobile/schedule/withchanges/byPupil", pupil_id,
+            **_sync(pupilId=pupil_id, dateFrom=date_from, dateTo=date_to),
         )
-        # Preserve the established lesson parser while normalizing the separate
-        # extracurricular schema. Namespace IDs to avoid collisions with lessons.
-        for item in extra:
-            sub = item.get("Substitution")
-            normalized = {
-                **item, "Id": f"extra-{item['Id']}", "Additional": True,
-                "Subject": {"Name": item.get("SchedulePupilDescription") or item.get("ScheduleDescription") or item.get("ExtraDescription") or "Zajęcia dodatkowe"},
-                "TeacherPrimary": item.get("Teacher"),
-                "Change": {"Type": 3} if sub and (sub.get("TimeStart") or sub.get("DateAt")) else None,
-            }
-            if sub:
-                old_slot = item.get("TimeSlot") or {}
-                normalized["Substitution"] = {
-                    **sub, "TeacherPrimary": sub.get("Teacher") or item.get("Teacher"),
-                    "Subject": normalized["Subject"],
-                    "DateAt": sub.get("DateAt") or sub.get("LessonDateAt") or item.get("DateAt"),
-                    "ChangeDateAt": sub.get("DateAt") or sub.get("LessonDateAt") or item.get("DateAt"),
-                    "TimeSlot": {"Start": sub.get("TimeStart") or old_slot.get("Start"),
-                                 "End": sub.get("TimeEnd") or old_slot.get("End"), "Position": None},
-                }
-            regular.append(normalized)
-        return regular
+
+    async def schedule_extra(self, rest_url: str, pupil_id: int, date_from: date, date_to: date) -> list[dict]:
+        """Zajęcia dodatkowe, sprowadzone do kształtu zwykłej lekcji (czyta je ten sam parser)."""
+        rows = await self._get_paged(
+            rest_url, "mobile/schedule/extra/withchanges/byPupil", pupil_id,
+            **_sync(pupilId=pupil_id, dateFrom=date_from, dateTo=date_to),
+        )
+        return [_normalize_extra(row) for row in rows]
 
     async def exams(self, rest_url: str, pupil_id: int, date_from: date, date_to: date) -> list[dict]:
         return await self._get_paged(

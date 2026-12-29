@@ -21,9 +21,13 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddC
     async_add_entities(entities)
 
 
+def _label(position: int | None, subject: str) -> str:
+    return f"{position} {subject}" if position else subject
+
+
 def _lesson_event(l: m.Lesson) -> CalendarEvent:
     prefix = "ODWOŁANA: " if l.cancelled else (
-        "Przeniesienie: " if l.change_type == 3 else ("Zmiana: " if l.changed else "")
+        "Przeniesienie: " if l.moved else ("Zmiana: " if l.changed else "")
     )
     if l.additional and not l.cancelled:
         prefix = "DODATKOWE: " + prefix
@@ -32,23 +36,24 @@ def _lesson_event(l: m.Lesson) -> CalendarEvent:
         f"Grupa: {l.group}" if l.group else None,
         l.change_note,
     ]))
-    return CalendarEvent(start=l.start, end=l.end, summary=prefix + " ".join(str(value) for value in (l.position, l.subject) if value),
+    return CalendarEvent(start=l.start, end=l.end, summary=prefix + _label(l.position, l.subject),
                          location=l.room, description=desc or None, uid=l.key)
 
 
 def _lesson_events(l: m.Lesson) -> list[CalendarEvent]:
-    """A moved lesson is one lesson plus a cancelled event in its old slot."""
+    """Lekcja przeniesiona to dwa wydarzenia: odwołane w starym terminie i nowe w docelowym."""
     events = []
     if l.previous_start and l.previous_end:
         old_desc = "\n".join(filter(None, [
             f"Nauczyciel: {l.teacher}" if l.teacher else None,
             f"Grupa: {l.group}" if l.group else None,
-            f"Przeniesiono na: {l.start.strftime('%H:%M')}–{l.end.strftime('%H:%M')}",
+            f"Przeniesiono na: {'' if l.day == l.previous_day else l.day.strftime('%d.%m ')}"
+            f"{l.start.strftime('%H:%M')}–{l.end.strftime('%H:%M')}",
         ]))
         events.append(CalendarEvent(
             start=l.previous_start,
             end=l.previous_end,
-            summary=f"ODWOŁANA: {l.previous_position or ''} {l.subject}".strip(),
+            summary="ODWOŁANA: " + _label(l.previous_position, l.subject),
             location=l.room,
             description=old_desc or None,
             uid=f"{l.key}-moved-from",
@@ -58,17 +63,17 @@ def _lesson_events(l: m.Lesson) -> list[CalendarEvent]:
 
 
 def _schedule_events(p: m.PupilData) -> list[CalendarEvent]:
-    events = [event for l in p.lessons for event in _lesson_events(l)]
-    for raw in p.free_days:
-        first, last = m.to_date(raw.get("From")), m.to_date(raw.get("To"))
-        if not first or not last or last < first:
-            continue
-        day = first
-        while day <= last:
-            events.append(CalendarEvent(
-                start=day, end=day + timedelta(days=1), summary=raw.get("Name") or "Dzień wolny",
-                uid=f"F{raw['Id']}-{day.isoformat()}",
-            ))
+    return [event for l in p.lessons for event in _lesson_events(l)]
+
+
+def _free_day_events(p: m.PupilData) -> list[CalendarEvent]:
+    """Osobne wydarzenie na każdy dzień — stały UID mimo zmiany długości zakresu."""
+    events = []
+    for free in p.free_days:
+        day = free.first
+        while day <= free.last:
+            events.append(CalendarEvent(start=day, end=day + timedelta(days=1), summary=free.name,
+                                        uid=f"{free.key}-{day.isoformat()}"))
             day += timedelta(days=1)
     return events
 
@@ -97,13 +102,16 @@ class LessonsCalendar(VulcanEntity, CalendarEntity):
 
     @property
     def event(self) -> CalendarEvent | None:
+        # Bez dni wolnych: wydarzenie całodzienne trzymałoby kalendarz w stanie „on”
+        # przez całe ferie, a stan ma mówić, czy trwa lekcja.
         now = dt_util.now()
         upcoming = sorted((e for e in self._events() if e.end_datetime_local > now and not e.summary.startswith("ODWOŁANA")),
                           key=lambda e: e.start_datetime_local)
         return upcoming[0] if upcoming else None
 
     async def async_get_events(self, hass, start_date: datetime, end_date: datetime) -> list[CalendarEvent]:
-        return [e for e in self._events() if _in_range(e, start_date, end_date)]
+        events = self._events() + (_free_day_events(self.pupil) if self.pupil else [])
+        return [e for e in events if _in_range(e, start_date, end_date)]
 
 
 class DutiesCalendar(VulcanEntity, CalendarEntity):

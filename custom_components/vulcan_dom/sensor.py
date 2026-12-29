@@ -65,6 +65,15 @@ def _changes(p: m.PupilData) -> list[m.Lesson]:
     return p.changes_between(_today(), _today() + timedelta(days=7))
 
 
+def _change_text(l: m.Lesson) -> str:
+    co = f"lekcja {l.position}" if l.position or not l.additional else "zajęcia dodatkowe"
+    stan = "ODWOŁANA " if l.cancelled else ("PRZENIESIONA " if l.moved else "")
+    skad = ""
+    if l.moved:
+        skad = f" (z {'' if l.previous_day == l.day else l.previous_day.isoformat() + ' '}{l.previous_start.strftime('%H:%M')})"
+    return f"{l.day.isoformat()} {co}: {stan}{l.subject}{skad}" + (f" ({l.teacher})" if l.teacher else "")
+
+
 def _att_entry(a: m.Attendance) -> dict[str, Any]:
     return {"data": a.day.isoformat(), "lekcja": a.position, "przedmiot": a.subject,
             "rodzaj": a.kind, "spoznienie": a.late}
@@ -103,7 +112,7 @@ def _note_entry(n: m.Note) -> dict[str, Any]:
 
 def _notes_attrs(p: m.PupilData) -> dict[str, Any]:
     # Najnowsze pierwsze, uwagi bez daty na końcu. Treść przycinamy jak w zdarzeniach,
-    # a listę do MAX_LIST — atrybuty trafiają do recordera przy każdej zmianie stanu.
+    # a listę do MAX_LIST. Do recordera nie trafia wcale (patrz VulcanNotesSensor).
     # Zdarzenie `new_note` widzi tylko uwagi wpisane po konfiguracji; atrybut pokazuje też starsze.
     notes = sorted(p.notes, key=lambda n: (n.day is not None, n.day or date.min), reverse=True)
     return {
@@ -189,10 +198,7 @@ SENSORS: tuple[VulcanSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         value=lambda p: len(_changes(p)),
         attrs=lambda p: {"zmiany": [
-            f"{l.day.isoformat()} lekcja {l.position}: "
-            f"{'PRZENIESIONA ' if l.change_type == 3 else ('ODWOŁANA ' if l.cancelled else '')}{l.subject}"
-            + (f" (z {l.previous_start.strftime('%H:%M')})" if l.previous_start else "")
-            + (f" ({l.teacher})" if l.teacher else "") for l in _changes(p)[:MAX_LIST]
+            _change_text(l) for l in _changes(p)[:MAX_LIST]
         ]},
     ),
     VulcanSensorDescription(
@@ -239,7 +245,9 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddC
     coord = entry.runtime_data
     entities: list[SensorEntity] = []
     for pupil_id in coord.data:
-        entities += [VulcanSensor(coord, pupil_id, d) for d in SENSORS]
+        entities += [
+            (VulcanNotesSensor if d.key == "notes" else VulcanSensor)(coord, pupil_id, d) for d in SENSORS
+        ]
         entities.append(VulcanLastSync(coord, pupil_id))
     async_add_entities(entities)
 
@@ -262,6 +270,12 @@ class VulcanSensor(VulcanEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         return self.entity_description.attrs(self.pupil) if self.pupil else {}
+
+
+class VulcanNotesSensor(VulcanSensor):
+    """Uwagi: treść widać w encji, ale nie odkłada się w bazie historii."""
+
+    _unrecorded_attributes = frozenset({"uwagi"})
 
 
 class VulcanLastSync(VulcanEntity, SensorEntity):

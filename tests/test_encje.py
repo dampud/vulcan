@@ -242,38 +242,81 @@ async def test_sensor_frekwencji_pokazuje_wnioski_w_toku(hass, setup_entry):
     assert czeka.isdisjoint({(w["data"], w["lekcja"]) for w in stan.attributes["wnioski"]})
 
 
-async def test_plan_zawiera_dodatkowe_i_cale_dni_wolne(hass, entry, setup_entry):
-    from custom_components.vulcan_dom.calendar import _schedule_events
+KOLO = {
+    "Id": 1, "DateAt": dane.JUTRO.isoformat(),  # Id jak u zwykłej lekcji — nie mogą się skleić
+    "SchedulePupilDescription": "Koło testowe", "Teacher": {"DisplayName": "Jan Testowy"},
+    "TimeSlot": {"Start": "07:10", "End": "07:55", "Position": -1}, "Substitution": None,
+}
+WOLNE = [
+    {"Id": -1, "Name": "Święto testowe", "From": dane.POJUTRZE.isoformat(), "To": dane.POJUTRZE.isoformat()},
+    {"Id": 2, "Name": "Dzień wolny", "From": (dane.POJUTRZE + timedelta(days=1)).isoformat(),
+     "To": (dane.POJUTRZE + timedelta(days=2)).isoformat()},
+]
+PLAN = "calendar.ala_testowa_plan_lekcji"
 
-    setup_entry.data["mobile/schedule/extra/withchanges/byPupil"] = [{
-        "Id": 9001, "DateAt": dane.JUTRO.isoformat(),
-        "SchedulePupilDescription": "Koło testowe", "Teacher": {"DisplayName": "Jan Testowy"},
-        "TimeSlot": {"Start": "08:00", "End": "08:45", "Position": -1}, "Substitution": None,
-    }]
-    setup_entry.data["mobile/school/vacation"] = [
-        {"Id": -1, "Name": "Święto testowe", "From": dane.POJUTRZE.isoformat(), "To": dane.POJUTRZE.isoformat()},
-        {"Id": 2, "Name": "Dzień wolny", "From": (dane.POJUTRZE + timedelta(days=1)).isoformat(),
-         "To": (dane.POJUTRZE + timedelta(days=2)).isoformat()},
-    ]
+
+async def wydarzenia(hass, od, do) -> list[dict]:
+    out = await hass.services.async_call(
+        "calendar", "get_events",
+        {"entity_id": PLAN, "start_date_time": f"{od.isoformat()} 00:00:00", "end_date_time": f"{do.isoformat()} 00:00:00"},
+        blocking=True, return_response=True,
+    )
+    return out[PLAN]["events"]
+
+
+async def test_plan_zawiera_dodatkowe_i_cale_dni_wolne(hass, entry, setup_entry):
+    setup_entry.data["mobile/schedule/extra/withchanges/byPupil"] = [KOLO]
+    setup_entry.data["mobile/school/vacation"] = WOLNE
     await entry.runtime_data.async_refresh()
     await hass.async_block_till_done()
-    pupil = entry.runtime_data.data[dane.PUPIL_ID]
-    events = _schedule_events(pupil)
-    extra = next(e for e in events if e.summary == "DODATKOWE: Koło testowe")
-    assert extra.start.hour == 8 and extra.start.date() == dane.JUTRO
-    assert pupil.first_lesson(dane.JUTRO).additional
-    free = [e for e in events if e.uid.startswith("F")]
-    assert len(free) == 3 and len({e.uid for e in free}) == 3
-    assert all(e.end - e.start == timedelta(days=1) for e in free)
-    assert free[-1].start == dane.POJUTRZE + timedelta(days=2)
+    events = await wydarzenia(hass, dane.JUTRO, dane.JUTRO + timedelta(days=10))
+    extra = next(e for e in events if e["summary"] == "DODATKOWE: Koło testowe")
+    assert extra["start"].startswith(f"{dane.JUTRO.isoformat()}T07:10")
+    free = [e for e in events if e["summary"] in ("Święto testowe", "Dzień wolny")]
+    assert [e["start"] for e in free] == [(dane.POJUTRZE + timedelta(days=i)).isoformat() for i in range(3)]
     call = setup_entry.path_calls("mobile/school/vacation")[-1]
     assert call["params"]["constituentId"] == str(dane.CONSTITUENT_ID)
 
 
-async def test_blad_dni_wolnych_zachowuje_poprzedni_plan(hass, entry, setup_entry):
-    before = entry.runtime_data.data
-    setup_entry.fail["mobile/school/vacation"] = (503, 0)
+async def test_dzien_wolny_nie_trzyma_kalendarza_w_stanie_on(hass, entry, setup_entry):
+    setup_entry.data["mobile/school/vacation"] = [
+        {"Id": 3, "Name": "Ferie", "From": dane.DZIS.isoformat(), "To": dane.POJUTRZE.isoformat()}]
     await entry.runtime_data.async_refresh()
     await hass.async_block_till_done()
-    assert not entry.runtime_data.last_update_success
-    assert entry.runtime_data.data == before
+    stan = hass.states.get(PLAN)  # 06:30, pierwsza lekcja o 08:00
+    assert stan.state == "off" and "Matematyka" in stan.attributes["message"]
+
+
+async def test_dodatkowe_przesuwaja_pierwsza_lekcje_tylko_po_wlaczeniu(hass, entry, setup_entry):
+    setup_entry.data["mobile/schedule/extra/withchanges/byPupil"] = [KOLO]
+    await entry.runtime_data.async_refresh()
+    assert entry.runtime_data.data[dane.PUPIL_ID].first_lesson(dane.JUTRO).subject == "Polski"
+    hass.config_entries.async_update_entry(entry, options={"extra_first": True})
+    await hass.async_block_till_done()
+    assert entry.runtime_data.data[dane.PUPIL_ID].first_lesson(dane.JUTRO).subject == "Koło testowe"
+
+
+async def test_blad_dodatkow_nie_psuje_planu_i_zostawia_poprzednie(hass, entry, setup_entry, caplog):
+    """Szkoła może nie wystawiać tych zasobów — reszta dziennika ma działać dalej."""
+    setup_entry.data["mobile/schedule/extra/withchanges/byPupil"] = [KOLO]
+    setup_entry.data["mobile/school/vacation"] = WOLNE
+    coord = entry.runtime_data
+    await coord.async_refresh()
+    before = coord.data[dane.PUPIL_ID]
+    setup_entry.fail["mobile/schedule/extra/withchanges/byPupil"] = (200, 200)
+    setup_entry.fail["mobile/school/vacation"] = (503, 0)
+    await coord.async_refresh()
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    po = coord.data[dane.PUPIL_ID]
+    assert coord.last_update_success
+    assert po.lessons == before.lessons and po.free_days == before.free_days
+    ostrzezenia = [r for r in caplog.records if r.levelname == "WARNING" and "Nie udało się pobrać" in r.getMessage()]
+    assert len(ostrzezenia) == 2  # po jednym na źródło, nie co odświeżenie
+
+
+async def test_tresc_uwag_nie_trafia_do_recordera(hass, setup_entry):
+    info = hass.states.get(UWAGI).state_info
+    assert "uwagi" in info["unrecorded_attributes"]
+    # atrybut o tej samej nazwie w innych sensorach zapisuje się jak dotąd
+    assert "uwagi" not in hass.states.get("sensor.ala_testowa_pierwsza_lekcja_dzis").state_info["unrecorded_attributes"]

@@ -3,7 +3,7 @@
   vulcan register [PLIK|-]     rejestracja urządzenia z JSON-a z eduvulcan.pl/api/ap
   vulcan accounts              uczniowie, szkoła, uprawnienia (Capabilities)
   vulcan fetch RODZAJ          surowy JSON: schedule|exams|homework|grades|notes|lessons|
-                               messages|addressbook|lucky|vacations
+                               messages|addressbook|lucky|vacations|schedule-extra
   vulcan schema RODZAJ         same pola, typy i maski dat — bez treści
   vulcan parse RODZAJ          ile rekordów rozpoznaje parser integracji — bez treści
   vulcan fixture RODZAJ        zamaskowane rekordy do testów (bez treści dziennika)
@@ -97,7 +97,7 @@ async def cmd_accounts(args: argparse.Namespace) -> None:
 
 
 KINDS = ("schedule", "exams", "homework", "grades", "notes", "lessons", "messages", "addressbook",
-         "lucky", "vacations")
+         "lucky", "vacations", "schedule-extra")
 
 
 def zakres(args: argparse.Namespace) -> tuple[date, date]:
@@ -117,6 +117,8 @@ async def fetch_kind(api: VulcanApi, acc: dict, kind: str, d_from: date, d_to: d
     box = (acc.get("MessageBox") or {}).get("GlobalKey")
     if kind == "schedule":
         return await api.schedule(rest, pid, d_from, d_to)
+    if kind == "schedule-extra":
+        return await api.schedule_extra(rest, pid, d_from, d_to)
     if kind == "exams":
         return await api.exams(rest, pid, d_from, d_to)
     if kind == "homework":
@@ -124,7 +126,10 @@ async def fetch_kind(api: VulcanApi, acc: dict, kind: str, d_from: date, d_to: d
     if kind == "lessons":
         return await api.lessons(rest, pid, d_from, d_to)
     if kind == "vacations":
-        return await api.vacations(rest, pid, d_from, d_to, acc["ConstituentUnit"]["Id"])
+        constituent = (acc.get("ConstituentUnit") or {}).get("Id")
+        if constituent is None:
+            raise SystemExit("konto nie ma ConstituentUnit — brak listy dni wolnych")
+        return await api.vacations(rest, pid, d_from, d_to, constituent)
     if kind == "notes":
         return await api.notes(rest, pid)
     if kind == "grades":

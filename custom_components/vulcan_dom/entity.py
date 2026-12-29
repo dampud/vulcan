@@ -16,13 +16,12 @@ class VulcanEntity(CoordinatorEntity[VulcanCoordinator]):
     def __init__(self, coordinator: VulcanCoordinator, pupil_id: int, key: str) -> None:
         super().__init__(coordinator)
         self.pupil_id = pupil_id
-        self._attr_unique_id = f"{pupil_id}_{key}"
+        self._attr_unique_id = f"{coordinator.pupil_key(pupil_id)}_{key}"
         self._attr_translation_key = key
-        pupil = coordinator.data[pupil_id]
         acc = coordinator.account_for(pupil_id)
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, str(pupil_id))},
-            name=pupil.name,
+            identifiers={(DOMAIN, coordinator.pupil_key(pupil_id))},
+            name=coordinator.device_name(acc),
             manufacturer="VULCAN (nieoficjalnie)",
             model=f"klasa {acc.get('ClassDisplay') or '?'}",
             suggested_area=None,

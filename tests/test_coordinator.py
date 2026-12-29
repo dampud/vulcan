@@ -86,6 +86,7 @@ async def test_zmiana_w_planie_daje_zdarzenie(hass, entry, setup_entry, zdarzeni
 
 
 PLAN = "mobile/schedule/withchanges/byPupil"
+DODATKOWE = "mobile/schedule/extra/withchanges/byPupil"
 
 
 async def test_cisza_nocna_wstrzymuje_odpytywanie(hass, entry, setup_entry, frozen_time):
@@ -111,7 +112,8 @@ async def test_cisza_nocna_pobiera_tylko_plan_co_godzine(hass, entry, setup_entr
     frozen_time.move_to(f"{dane.DZIS.isoformat()} 23:30:00+02:00")
     await odswiez(hass, entry)
     nowe = setup_entry.calls[przed:]
-    assert nowe and {c["path"] for c in nowe} == {PLAN}  # sam plan, bez ocen, skrzynki itd.
+    # sam plan (z zajęciami dodatkowymi), bez ocen, skrzynki itd.
+    assert nowe and {c["path"] for c in nowe} == {PLAN, DODATKOWE}
     zmiany = [z for z in zdarzenia if z["type"] == "schedule_change"]
     assert len(zmiany) == 1 and zmiany[0]["cancelled"] is True
     assert any(l.cancelled for l in entry.runtime_data.data[dane.PUPIL_ID].lessons)
@@ -124,7 +126,7 @@ async def test_cisza_nocna_pobiera_tylko_plan_co_godzine(hass, entry, setup_entr
     # po godzinie znowu sam plan
     frozen_time.move_to(f"{dane.JUTRO.isoformat()} 00:31:00+02:00")
     await odswiez(hass, entry)
-    assert {c["path"] for c in setup_entry.calls[po_planie:]} == {PLAN}
+    assert {c["path"] for c in setup_entry.calls[po_planie:]} == {PLAN, DODATKOWE}
 
 
 async def test_blad_planu_w_ciszy_nie_psuje_encji(hass, entry, setup_entry, frozen_time):
